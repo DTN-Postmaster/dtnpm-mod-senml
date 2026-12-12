@@ -494,10 +494,6 @@ export function SenmlView() {
                   <span>⏱️</span>
                   <span>{formatTimeAgo(card.utc)}</span>
                 </span>
-
-                <span class="text-[10px] uppercase font-mono px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-400">
-                  #{card.display_order ?? index + 1}
-                </span>
               </div>
             </div>
           ))}
