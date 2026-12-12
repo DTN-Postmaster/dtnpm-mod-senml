@@ -1,5 +1,6 @@
 import { h } from 'preact';
 import { useState, useEffect, useRef } from 'preact/hooks';
+import { Icon } from '@dtnpm/web-core-ui/components/Icon';
 
 export interface SenmlCard {
   id: number;
@@ -291,7 +292,7 @@ export function SenmlView() {
       <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 bg-white dark:bg-slate-800 p-4 rounded-xl shadow-xs border border-slate-200 dark:border-slate-700">
         <div>
           <h1 class="text-xl sm:text-2xl font-bold text-slate-900 dark:text-white flex items-center gap-2">
-            <span>📊</span>
+            <Icon name="activity" size={20} className="text-emerald-600 dark:text-emerald-400" />
             <span>SenML Telemetry</span>
             <span class="text-xs font-normal text-slate-500 dark:text-slate-400 bg-slate-100 dark:bg-slate-700 px-2.5 py-0.5 rounded-full">
               RFC 8428
@@ -310,7 +311,7 @@ export function SenmlView() {
             }}
             class="inline-flex items-center gap-1.5 px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-semibold rounded-lg shadow-xs transition-colors"
           >
-            <span>➕</span>
+            <Icon name="plus" size={14} />
             <span>Add Card</span>
           </button>
 
@@ -320,7 +321,7 @@ export function SenmlView() {
               class="inline-flex items-center gap-1.5 px-3 py-2 bg-slate-100 hover:bg-rose-50 text-slate-600 hover:text-rose-600 dark:bg-slate-700 dark:hover:bg-rose-950/40 dark:text-slate-300 dark:hover:text-rose-400 text-xs sm:text-sm font-semibold rounded-lg border border-slate-200 dark:border-slate-600 transition-colors"
               title="Clear dashboard"
             >
-              <span>🗑️</span>
+              <Icon name="trash-2" size={14} />
               <span class="hidden sm:inline">Clear All</span>
             </button>
           )}
@@ -331,7 +332,7 @@ export function SenmlView() {
             title="Refresh"
             aria-label="Refresh"
           >
-            🔄
+            <Icon name="refresh-cw" size={14} />
           </button>
         </div>
       </div>
@@ -340,7 +341,7 @@ export function SenmlView() {
       {error && (
         <div class="bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-900 text-rose-800 dark:text-rose-200 px-4 py-3 rounded-xl text-sm flex items-center justify-between">
           <div class="flex items-center gap-2">
-            <span>⚠️</span>
+            <Icon name="alert-triangle" size={16} className="text-amber-500" />
             <span>{error}</span>
           </div>
           <button onClick={() => setError(null)} class="text-rose-500 hover:text-rose-700 font-bold">
@@ -358,7 +359,7 @@ export function SenmlView() {
       ) : cards.length === 0 ? (
         /* Empty state */
         <div class="text-center py-16 bg-white dark:bg-slate-800 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 p-8">
-          <div class="text-4xl mb-3">📡</div>
+          <div class="mb-3 flex justify-center"><Icon name="radio" size={36} className="text-slate-300 dark:text-slate-600" /></div>
           <h3 class="text-base font-bold text-slate-900 dark:text-white">No metrics on dashboard</h3>
           <p class="text-xs sm:text-sm text-slate-500 dark:text-slate-400 max-w-md mx-auto mt-1 mb-6">
             Measurements received on <code class="font-mono">dtn://&lt;node&gt;/senml</code> are stored in the database. Click the button below to add a card to this dashboard.
@@ -370,7 +371,7 @@ export function SenmlView() {
             }}
             class="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-lg text-sm transition-colors shadow-xs"
           >
-            ➕ Add Card
+            <span class="inline-flex items-center gap-1.5"><Icon name="plus" size={14} /> Add Card</span>
           </button>
         </div>
       ) : (
@@ -404,7 +405,7 @@ export function SenmlView() {
                         title="Save"
                         aria-label="Save"
                       >
-                        ✓
+                        <Icon name="check" size={14} />
                       </button>
                       <button
                         onClick={() => setEditingCardId(null)}
@@ -412,7 +413,7 @@ export function SenmlView() {
                         title="Cancel"
                         aria-label="Cancel"
                       >
-                        ✕
+                        <Icon name="x" size={14} />
                       </button>
                     </div>
                   ) : (
@@ -429,7 +430,7 @@ export function SenmlView() {
                         title="Edit label"
                         aria-label="Edit label"
                       >
-                        ✏️
+                        <Icon name="pencil" size={13} />
                       </button>
                     </div>
                   )}
@@ -468,7 +469,7 @@ export function SenmlView() {
                     title="Remove from dashboard"
                     aria-label="Remove from dashboard"
                   >
-                    ✕
+                    <Icon name="x" size={14} />
                   </button>
                 </div>
               </div>
@@ -491,7 +492,7 @@ export function SenmlView() {
                   class="cursor-help flex items-center gap-1"
                   title={card.utc ? new Date(card.utc).toISOString() : 'Unknown'}
                 >
-                  <span>⏱️</span>
+                  <Icon name="clock" size={12} className="text-slate-400" />
                   <span>{formatTimeAgo(card.utc)}</span>
                 </span>
               </div>
@@ -512,14 +513,14 @@ export function SenmlView() {
             <div class="p-6">
               <div class="flex items-center justify-between pb-3 border-b border-slate-200 dark:border-slate-700">
                 <h3 id="modal-add-card-title" class="text-lg font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                  <span>➕</span>
+                  <Icon name="plus" size={14} />
                   <span>Add Metric to Dashboard</span>
                 </h3>
                 <button
                   onClick={() => setIsAddModalOpen(false)}
                   class="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
                 >
-                  ✕
+                  <Icon name="x" size={16} />
                 </button>
               </div>
 
