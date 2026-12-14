@@ -527,7 +527,7 @@ export function SenmlView() {
               <form onSubmit={handleAddCardSubmit} class="mt-4 space-y-4">
                 {/* Select from discovered metrics */}
                 <div>
-                  <label class="block text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">
+                  <label class="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
                     Select from received metrics
                   </label>
                   <select
@@ -550,7 +550,7 @@ export function SenmlView() {
 
                 {/* Or enter custom metric name */}
                 <div>
-                  <label class="block text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">
+                  <label class="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
                     Or enter a full metric name
                   </label>
                   <input
@@ -568,7 +568,7 @@ export function SenmlView() {
 
                 {/* Custom label / alias */}
                 <div>
-                  <label class="block text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">
+                  <label class="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
                     Display Label / Alias (optional)
                   </label>
                   <input
