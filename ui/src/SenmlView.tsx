@@ -362,7 +362,7 @@ export function SenmlView() {
           <div class="mb-3 flex justify-center"><Icon name="radio" size={36} className="text-slate-300 dark:text-slate-600" /></div>
           <h3 class="text-base font-bold text-slate-900 dark:text-white">No metrics on dashboard</h3>
           <p class="text-xs sm:text-sm text-slate-500 dark:text-slate-400 max-w-md mx-auto mt-1 mb-6">
-            Measurements received on <code class="font-mono">dtn://&lt;node&gt;/senml</code> are stored in the database. Click the button below to add a card to this dashboard.
+            Measurements received on <code class="font-mono">dtn://&lt;node&gt;/senml</code> are recorded automatically. Add a card to monitor any metric on this dashboard.
           </p>
           <button
             onClick={() => {
@@ -542,7 +542,7 @@ export function SenmlView() {
                     <option value="">-- Choose an existing metric --</option>
                     {availableMetrics.map((m) => (
                       <option key={m.id} value={m.name}>
-                        {m.name} {m.unit ? `(${m.unit})` : ''} {m.is_visible ? '· [Already shown]' : ''}
+                        {m.name} {m.unit ? `(${m.unit})` : ''} {m.is_visible ? '· Already shown' : ''}
                       </option>
                     ))}
                   </select>
