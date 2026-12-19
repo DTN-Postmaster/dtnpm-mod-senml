@@ -22,7 +22,7 @@ Provide the complete fullstack SenML telemetry (RFC 8428) application module (`W
   - **Sums (`s` / `bs`)**: Accumulator values must not be artificially overwritten to `0.0` when absent.
   - **Non-finite Numbers**: Strict rejection of `NaN`, `Infinity`, and `-Infinity` floats in CBOR and JSON encoding to prevent poisoning calculations and databases.
 - **Resource Bounding & DoS**:
-  - Every SenML pack is strictly bounded: maximum size of 2 MiB and maximum of 1,000 records per payload.
+  - Every SenML pack is strictly bounded: maximum payload size of 1 MiB (`MAX_SENML_PAYLOAD_BYTES`; pre-stream bundle cap `1 MiB + 64 KiB`) and maximum of 4,096 records per payload (`MAX_SENML_RECORDS`).
 - **Transactional and Atomic Writes**:
   - All record insertions for a single pack in the SQLite database execute within a single transaction (`conn.transaction()`), guaranteeing atomicity and preventing partial inconsistencies.
 - **Supply-Chain & VEX**:

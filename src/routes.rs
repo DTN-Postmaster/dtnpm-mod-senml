@@ -13,7 +13,7 @@ use tokio_stream::wrappers::BroadcastStream;
 
 use crate::SenmlState as AppState;
 
-/// Query parameters for `GET /api/v1/senml/metrics/latest`.
+/// Query parameters for `GET /api/senml/v1/metrics/latest`.
 #[derive(Debug, Deserialize, Default)]
 pub struct LatestMetricsQuery {
     pub id: Option<String>,
@@ -21,7 +21,7 @@ pub struct LatestMetricsQuery {
     pub dashboard_only: Option<bool>,
 }
 
-/// Query parameters for `GET /api/v1/senml/history` (Open MCT Telemetry API).
+/// Query parameters for `GET /api/senml/v1/history` (Open MCT Telemetry API).
 #[derive(Debug, Deserialize)]
 pub struct HistoryQuery {
     pub id: String,
@@ -53,7 +53,7 @@ fn internal_error<E: std::fmt::Display>(err: E) -> (StatusCode, Json<serde_json:
     )
 }
 
-/// GET /api/v1/senml/metrics - Returns the list of all known telemetry metrics.
+/// GET /api/senml/v1/metrics - Returns the list of all known telemetry metrics.
 pub async fn get_metrics(State(state): State<AppState>) -> impl IntoResponse {
     match state.senml_manager.storage().list_metrics() {
         Ok(metrics) => (StatusCode::OK, Json(json!(metrics))).into_response(),
@@ -61,7 +61,7 @@ pub async fn get_metrics(State(state): State<AppState>) -> impl IntoResponse {
     }
 }
 
-/// GET /api/v1/senml/metrics/latest - Returns latest point for metrics (with optional filtering).
+/// GET /api/senml/v1/metrics/latest - Returns latest point for metrics (with optional filtering).
 pub async fn get_latest_metrics(
     State(state): State<AppState>,
     Query(query): Query<LatestMetricsQuery>,
@@ -97,7 +97,7 @@ pub async fn get_latest_metrics(
     }
 }
 
-/// GET /api/v1/senml/history - Historical time series for Open MCT (`?id=...&start=...&end=...`).
+/// GET /api/senml/v1/history - Historical time series for Open MCT (`?id=...&start=...&end=...`).
 pub async fn get_history(
     State(state): State<AppState>,
     Query(query): Query<HistoryQuery>,
@@ -117,7 +117,7 @@ pub async fn get_history(
     }
 }
 
-/// GET /api/v1/senml/stream - Real-time Server-Sent Events stream for telemetry (Open MCT compatible).
+/// GET /api/senml/v1/stream - Real-time Server-Sent Events stream for telemetry (Open MCT compatible).
 pub async fn get_stream(
     State(state): State<AppState>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
@@ -135,7 +135,7 @@ pub async fn get_stream(
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
-/// GET /api/v1/senml/dashboard/cards - Returns all cards configured for the active dashboard.
+/// GET /api/senml/v1/dashboard/cards - Returns all cards configured for the active dashboard.
 pub async fn get_dashboard_cards(State(state): State<AppState>) -> impl IntoResponse {
     match state.senml_manager.storage().get_latest_metrics(None, true) {
         Ok(cards) => (StatusCode::OK, Json(json!(cards))).into_response(),
@@ -143,7 +143,7 @@ pub async fn get_dashboard_cards(State(state): State<AppState>) -> impl IntoResp
     }
 }
 
-/// POST /api/v1/senml/dashboard/cards - Adds a metric card to the active dashboard.
+/// POST /api/senml/v1/dashboard/cards - Adds a metric card to the active dashboard.
 pub async fn add_dashboard_card(
     State(state): State<AppState>,
     Json(payload): Json<AddCardRequest>,
@@ -167,7 +167,7 @@ pub async fn add_dashboard_card(
     }
 }
 
-/// PUT /api/v1/senml/dashboard/cards/{id} - Updates label or order of a dashboard card.
+/// PUT /api/senml/v1/dashboard/cards/{id} - Updates label or order of a dashboard card.
 pub async fn update_dashboard_card(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<i64>,
@@ -183,7 +183,7 @@ pub async fn update_dashboard_card(
     }
 }
 
-/// DELETE /api/v1/senml/dashboard/cards/{id} - Removes a card from the dashboard.
+/// DELETE /api/senml/v1/dashboard/cards/{id} - Removes a card from the dashboard.
 pub async fn remove_dashboard_card(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<i64>,
@@ -198,7 +198,7 @@ pub async fn remove_dashboard_card(
     }
 }
 
-/// DELETE /api/v1/senml/dashboard/cards - Clears all cards from the dashboard.
+/// DELETE /api/senml/v1/dashboard/cards - Clears all cards from the dashboard.
 pub async fn clear_dashboard_cards(State(state): State<AppState>) -> impl IntoResponse {
     match state.senml_manager.storage().clear_dashboard() {
         Ok(()) => (StatusCode::OK, Json(json!({ "status": "cleared" }))).into_response(),
