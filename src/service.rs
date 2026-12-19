@@ -60,6 +60,11 @@ impl SenmlService {
                 "SenmlService: dropping delivered bundle due to strict policy without valid BPSec signature"
             );
             return Ok(());
+        } else if policy == VerifyPolicy::Warn && auth_status != AuthStatus::Valid {
+            warn!(
+                auth_status = ?auth_status,
+                "SenmlService: accepting delivered bundle under warn policy without valid BPSec signature"
+            );
         }
 
         let bundle = &parsed.bundle;
@@ -172,8 +177,11 @@ mod tests {
     use hardy_bpa::stream::RecvError;
     use hardy_bpv7::builder::Builder;
     use hardy_bpv7::creation_timestamp::CreationTimestamp;
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
+    use tracing::instrument::WithSubscriber;
 
     fn make_senml_service(keystore: Arc<DirectionalKeyStore>) -> (SenmlService, SenmlManager) {
         let storage = SenmlStorage::new(None, None).unwrap();
@@ -277,24 +285,214 @@ mod tests {
         assert_eq!(manager.storage().list_metrics().unwrap().len(), 1);
     }
 
+    #[derive(Debug, Clone)]
+    struct CapturedEvent {
+        level: tracing::Level,
+        fields: BTreeMap<String, String>,
+    }
+
+    struct FieldRecorder(BTreeMap<String, String>);
+
+    impl tracing::field::Visit for FieldRecorder {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.insert(field.name().to_string(), value.to_string());
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0
+                .insert(field.name().to_string(), format!("{value:?}"));
+        }
+    }
+
+    struct CapturingSubscriber {
+        events: Arc<Mutex<Vec<CapturedEvent>>>,
+    }
+
+    impl CapturingSubscriber {
+        fn new() -> (Self, Arc<Mutex<Vec<CapturedEvent>>>) {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            (
+                Self {
+                    events: Arc::clone(&events),
+                },
+                events,
+            )
+        }
+    }
+
+    impl tracing::Subscriber for CapturingSubscriber {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut recorder = FieldRecorder(BTreeMap::new());
+            event.record(&mut recorder);
+            if let Ok(mut guard) = self.events.lock() {
+                guard.push(CapturedEvent {
+                    level: *event.metadata().level(),
+                    fields: recorder.0,
+                });
+            }
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    fn sign_senml_bundle(raw: &[u8], secret: &[u8]) -> Vec<u8> {
+        let parsed = parse(Bytes::from(raw.to_vec())).unwrap();
+        let key = KeyEntry {
+            id: "test-key".into(),
+            direction: Direction::Outbound,
+            pattern: "dtn://stata/*".into(),
+            label: None,
+            secret: secret.to_vec(),
+            created_at: "now".into(),
+        };
+        sign_bundle_with_key(&parsed.bundle, raw, &key, None).unwrap()
+    }
+
+    async fn deliver_capturing_warns(service: &SenmlService, raw: Vec<u8>) -> Vec<CapturedEvent> {
+        let (subscriber, events) = CapturingSubscriber::new();
+        service
+            .handle_delivered_bundle(Bytes::from(raw))
+            .with_subscriber(subscriber)
+            .await
+            .unwrap();
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|ev| ev.level == tracing::Level::WARN)
+            .cloned()
+            .collect()
+    }
+
     #[tokio::test]
-    async fn warn_and_ignore_policies_accept_unsigned_bundles() {
-        let payload = br#"[{"bn":"urn:dtn:s:","n":"volt","v":13.8}]"#;
-        for policy in [VerifyPolicy::Warn, VerifyPolicy::Ignore] {
-            let keystore = Arc::new(DirectionalKeyStore::empty());
-            keystore.set_policy(policy).unwrap();
-            let (service, manager) = make_senml_service(keystore);
-            let unsigned = build_senml_bundle("dtn://f4jxq/senml", "dtn://stata/senml", payload);
-            service
-                .handle_delivered_bundle(Bytes::from(unsigned))
-                .await
-                .unwrap();
+    async fn warn_policy_logs_and_accepts_unverified_while_ignore_stays_silent() {
+        let valid_secret = b"senml_inbound_secret_key_32_byte";
+        let wrong_secret = b"wrong_secret_key_32_bytes_123456";
+
+        // 1. VerifyPolicy::Warn: warns on Unsigned, MissingKey, Invalid; silent on Valid; accepts all
+        let warn_keystore = Arc::new(DirectionalKeyStore::empty());
+        warn_keystore.set_policy(VerifyPolicy::Warn).unwrap();
+        warn_keystore
+            .add_key(
+                Direction::Inbound,
+                "dtn://f4jxq/*".to_string(),
+                valid_secret.to_vec(),
+                None,
+            )
+            .unwrap();
+        let (warn_service, warn_manager) = make_senml_service(warn_keystore);
+
+        let unsigned_raw = build_senml_bundle(
+            "dtn://f4jxq/senml",
+            "dtn://stata/senml",
+            br#"[{"bn":"urn:dtn:s:","n":"volt_unsigned","v":13.8}]"#,
+        );
+        let missing_base = build_senml_bundle(
+            "dtn://unknown/senml",
+            "dtn://stata/senml",
+            br#"[{"bn":"urn:dtn:s:","n":"volt_missing","v":13.7}]"#,
+        );
+        let missing_raw = sign_senml_bundle(&missing_base, valid_secret);
+        let invalid_base = build_senml_bundle(
+            "dtn://f4jxq/senml",
+            "dtn://stata/senml",
+            br#"[{"bn":"urn:dtn:s:","n":"volt_invalid","v":13.6}]"#,
+        );
+        let invalid_raw = sign_senml_bundle(&invalid_base, wrong_secret);
+        let valid_base = build_senml_bundle(
+            "dtn://f4jxq/senml",
+            "dtn://stata/senml",
+            br#"[{"bn":"urn:dtn:s:","n":"volt_valid","v":13.9}]"#,
+        );
+        let valid_raw = sign_senml_bundle(&valid_base, valid_secret);
+
+        for (raw, expected_status) in [
+            (unsigned_raw, "Unsigned"),
+            (missing_raw, "MissingKey"),
+            (invalid_raw, "Invalid"),
+        ] {
+            let warns = deliver_capturing_warns(&warn_service, raw).await;
             assert_eq!(
-                manager.storage().list_metrics().unwrap().len(),
+                warns.len(),
                 1,
-                "policy {policy:?} should accept unsigned"
+                "VerifyPolicy::Warn should emit one WARN for {expected_status}, got {warns:?}"
+            );
+            assert_eq!(
+                warns[0].fields.get("auth_status").map(String::as_str),
+                Some(expected_status)
+            );
+            assert!(
+                warns[0]
+                    .fields
+                    .get("message")
+                    .is_some_and(|m| m.contains("warn policy")),
+                "unexpected warn message: {:?}",
+                warns[0].fields.get("message")
             );
         }
+
+        let valid_warns = deliver_capturing_warns(&warn_service, valid_raw).await;
+        assert!(
+            valid_warns.is_empty(),
+            "VerifyPolicy::Warn must not emit WARN for valid signature, got {valid_warns:?}"
+        );
+        assert_eq!(
+            warn_manager.storage().list_metrics().unwrap().len(),
+            4,
+            "VerifyPolicy::Warn should accept all four bundles"
+        );
+
+        // 2. VerifyPolicy::Ignore: accepts silently without WARN logs
+        let ignore_keystore = Arc::new(DirectionalKeyStore::empty());
+        ignore_keystore.set_policy(VerifyPolicy::Ignore).unwrap();
+        ignore_keystore
+            .add_key(
+                Direction::Inbound,
+                "dtn://f4jxq/*".to_string(),
+                valid_secret.to_vec(),
+                None,
+            )
+            .unwrap();
+        let (ignore_service, ignore_manager) = make_senml_service(ignore_keystore);
+
+        let ignore_unsigned = build_senml_bundle(
+            "dtn://f4jxq/senml",
+            "dtn://stata/senml",
+            br#"[{"bn":"urn:dtn:s:","n":"ign_unsigned","v":12.4}]"#,
+        );
+        let ignore_invalid_base = build_senml_bundle(
+            "dtn://f4jxq/senml",
+            "dtn://stata/senml",
+            br#"[{"bn":"urn:dtn:s:","n":"ign_invalid","v":12.5}]"#,
+        );
+        let ignore_invalid = sign_senml_bundle(&ignore_invalid_base, wrong_secret);
+
+        for raw in [ignore_unsigned, ignore_invalid] {
+            let warns = deliver_capturing_warns(&ignore_service, raw).await;
+            assert!(
+                warns.is_empty(),
+                "VerifyPolicy::Ignore must stay silent, got {warns:?}"
+            );
+        }
+        assert_eq!(
+            ignore_manager.storage().list_metrics().unwrap().len(),
+            2,
+            "VerifyPolicy::Ignore should accept bundles silently"
+        );
     }
 
     struct TrackingRejectStream {
