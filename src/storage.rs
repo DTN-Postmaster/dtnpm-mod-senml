@@ -542,6 +542,10 @@ impl SenmlStorage {
             return Ok(());
         };
 
+        let _sync_guard = dtnpm_core::HamConfig::config_file_sync_lock()
+            .lock()
+            .map_err(|_| anyhow::anyhow!("config sync lock poisoned"))?;
+
         if !path.exists() {
             return Ok(());
         }
@@ -566,20 +570,19 @@ impl SenmlStorage {
             .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"));
 
         let new_content = if is_toml {
-            let mut doc: toml::Value = match toml::from_str(&content) {
-                Ok(v) => v,
-                Err(_) => return Ok(()),
-            };
-            if let Some(table) = doc.as_table_mut() {
-                let senml_val = toml::Value::try_from(dtnpm_core::config::SenmlConfig {
-                    metrics: metric_configs,
-                })?;
-                table.insert("senml".to_string(), senml_val);
-                Some(toml::to_string_pretty(&doc)?)
-            } else {
-                None
-            }
+            let senml_json = serde_json::to_value(dtnpm_core::config::SenmlConfig {
+                metrics: metric_configs,
+            })?;
+            Some(dtnpm_core::HamConfig::patch_toml_section_from_json(
+                &content,
+                "senml",
+                &senml_json,
+            )?)
         } else {
+            tracing::warn!(
+                "Hot-writing legacy YAML config {}: comments and formatting are not preserved; migrate to config.toml for lossless persistence",
+                path.display()
+            );
             let mut val: yaml_serde::Value = match yaml_serde::from_str(&content) {
                 Ok(v) => v,
                 Err(_) => return Ok(()),
@@ -597,9 +600,7 @@ impl SenmlStorage {
         };
 
         if let Some(serialized) = new_content {
-            let tmp_path = path.with_extension("tmp");
-            std::fs::write(&tmp_path, serialized)?;
-            std::fs::rename(tmp_path, path)?;
+            dtnpm_core::HamConfig::atomic_write_file_0600(&path, &serialized)?;
         }
 
         Ok(())
