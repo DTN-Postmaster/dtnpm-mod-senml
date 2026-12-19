@@ -53,11 +53,73 @@ pub struct TelemetryPoint {
     pub label: Option<String>,
 }
 
+/// Cached dictionary metadata for a metric, avoiding per-record `SELECT` queries on cache hits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CachedMetric {
+    id: i64,
+    custom_label: Option<String>,
+    unit: Option<String>,
+}
+
+impl From<&MetricEntry> for CachedMetric {
+    fn from(entry: &MetricEntry) -> Self {
+        Self {
+            id: entry.id,
+            custom_label: entry.custom_label.clone(),
+            unit: entry.unit.clone(),
+        }
+    }
+}
+
+fn has_non_empty_unit(unit: &Option<String>) -> bool {
+    unit.as_deref().is_some_and(|u| !u.is_empty())
+}
+
+fn backfill_unit_if_missing(
+    tx: &rusqlite::Transaction<'_>,
+    id: i64,
+    current_unit: &mut Option<String>,
+    incoming_unit: Option<&str>,
+) -> rusqlite::Result<bool> {
+    if !has_non_empty_unit(current_unit)
+        && let Some(u) = incoming_unit
+        && !u.is_empty()
+    {
+        tx.execute(
+            "UPDATE metric_dictionary SET unit = ?1 WHERE id = ?2 AND (unit IS NULL OR unit = '')",
+            params![u, id],
+        )?;
+        *current_unit = Some(u.to_string());
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn row_to_cached_metric(row: &rusqlite::Row<'_>) -> rusqlite::Result<CachedMetric> {
+    Ok(CachedMetric {
+        id: row.get(0)?,
+        custom_label: row.get(1)?,
+        unit: row.get(2)?,
+    })
+}
+
+fn row_to_metric_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<MetricEntry> {
+    let is_vis_int: i64 = row.get(5)?;
+    Ok(MetricEntry {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        unit: row.get(2)?,
+        custom_label: row.get(3)?,
+        display_order: row.get(4)?,
+        is_visible: is_vis_int != 0,
+    })
+}
+
 /// SQLite-backed SenML telemetry storage manager.
 #[derive(Clone)]
 pub struct SenmlStorage {
     conn: Arc<Mutex<Connection>>,
-    cache: Arc<RwLock<HashMap<String, i64>>>,
+    cache: Arc<RwLock<HashMap<String, CachedMetric>>>,
     config_path: Arc<RwLock<Option<PathBuf>>>,
 }
 
@@ -101,12 +163,13 @@ impl SenmlStorage {
                 .context("Failed to create SenML SQLite tables")?;
 
             let mut cache = HashMap::new();
-            let mut stmt = guard.prepare("SELECT name, id FROM metric_dictionary")?;
+            let mut stmt =
+                guard.prepare("SELECT id, custom_label, unit, name FROM metric_dictionary")?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
-                let name: String = row.get(0)?;
-                let id: i64 = row.get(1)?;
-                cache.insert(name, id);
+                let entry = row_to_cached_metric(row)?;
+                let name: String = row.get(3)?;
+                cache.insert(name, entry);
             }
             cache
         };
@@ -129,11 +192,11 @@ impl SenmlStorage {
         self.conn.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn read_cache(&self) -> std::sync::RwLockReadGuard<'_, HashMap<String, i64>> {
+    fn read_cache(&self) -> std::sync::RwLockReadGuard<'_, HashMap<String, CachedMetric>> {
         self.cache.read().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn write_cache(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<String, i64>> {
+    fn write_cache(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<String, CachedMetric>> {
         self.cache.write().unwrap_or_else(|p| p.into_inner())
     }
 
@@ -143,12 +206,17 @@ impl SenmlStorage {
 
     /// Synchronizes initial configured dashboard metrics from YAML.
     pub fn sync_initial_config(&self, metrics: &[DashboardMetricConfig]) -> Result<()> {
-        let conn = self.lock_conn();
-        let mut cache = self.write_cache();
+        if metrics.is_empty() {
+            return Ok(());
+        }
+
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        let mut staged_cache = Vec::with_capacity(metrics.len());
 
         for (idx, m) in metrics.iter().enumerate() {
             let order = (idx + 1) as i64;
-            conn.execute(
+            tx.execute(
                 r#"
                 INSERT INTO metric_dictionary (name, custom_label, display_order, is_visible)
                 VALUES (?1, ?2, ?3, 1)
@@ -160,13 +228,16 @@ impl SenmlStorage {
                 params![m.name, m.label, order],
             )?;
 
-            let id: i64 = conn.query_row(
-                "SELECT id FROM metric_dictionary WHERE name = ?1",
+            let cached = tx.query_row(
+                "SELECT id, custom_label, unit FROM metric_dictionary WHERE name = ?1",
                 params![m.name],
-                |row| row.get(0),
+                row_to_cached_metric,
             )?;
-            cache.insert(m.name.clone(), id);
+            staged_cache.push((m.name.clone(), cached));
         }
+
+        tx.commit()?;
+        self.write_cache().extend(staged_cache);
 
         Ok(())
     }
@@ -182,47 +253,12 @@ impl SenmlStorage {
         let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
 
-        let mut points_to_broadcast = Vec::new();
+        let mut staged_cache: HashMap<String, CachedMetric> = HashMap::new();
+        let mut points_to_broadcast = Vec::with_capacity(records.len());
 
-        for record in records {
-            // 1. Resolve or insert metric_id via cache / dictionary
-            let (metric_id, label, unit) = {
-                let cache = self.read_cache();
-                if let Some(&id) = cache.get(&record.name) {
-                    // Update unit if new unit provided and none stored
-                    if let Some(ref u) = record.unit {
-                        tx.execute(
-                            "UPDATE metric_dictionary SET unit = ?1 WHERE id = ?2 AND (unit IS NULL OR unit = '')",
-                            params![u, id],
-                        )?;
-                    }
-                    let (custom_label, cur_unit): (Option<String>, Option<String>) = tx.query_row(
-                        "SELECT custom_label, unit FROM metric_dictionary WHERE id = ?1",
-                        params![id],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )?;
-                    (id, custom_label, cur_unit)
-                } else {
-                    drop(cache);
-                    // Insert new discovered metric (hidden from dashboard by default)
-                    tx.execute(
-                        "INSERT OR IGNORE INTO metric_dictionary (name, unit, is_visible) VALUES (?1, ?2, 0)",
-                        params![record.name, record.unit],
-                    )?;
-                    let (id, custom_label, cur_unit): (i64, Option<String>, Option<String>) = tx
-                        .query_row(
-                            "SELECT id, custom_label, unit FROM metric_dictionary WHERE name = ?1",
-                            params![record.name],
-                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                        )?;
-                    let mut cache_mut = self.write_cache();
-                    cache_mut.insert(record.name.clone(), id);
-                    (id, custom_label, cur_unit)
-                }
-            };
-
-            // 2. Insert into telemetry_history
-            tx.execute(
+        {
+            let cache = self.read_cache();
+            let mut history_stmt = tx.prepare_cached(
                 r#"
                 INSERT INTO telemetry_history (metric_id, timestamp, value, str_value, ingest_time)
                 VALUES (?1, ?2, ?3, ?4, ?5)
@@ -231,31 +267,82 @@ impl SenmlStorage {
                     str_value = excluded.str_value,
                     ingest_time = excluded.ingest_time;
                 "#,
-                params![
+            )?;
+
+            for record in records {
+                // 1. Resolve or insert metric metadata via staged/in-memory cache & dictionary
+                let (metric_id, label, unit) = if let Some(existing) = staged_cache
+                    .get(&record.name)
+                    .or_else(|| cache.get(&record.name))
+                {
+                    if !has_non_empty_unit(&existing.unit)
+                        && let Some(u) = record.unit.as_deref()
+                        && !u.is_empty()
+                    {
+                        let mut updated = existing.clone();
+                        backfill_unit_if_missing(&tx, updated.id, &mut updated.unit, Some(u))?;
+                        let id = updated.id;
+                        let label = updated.custom_label.clone();
+                        let unit = updated.unit.clone();
+                        staged_cache.insert(record.name.clone(), updated);
+                        (id, label, unit)
+                    } else {
+                        let unit = record.unit.clone().or_else(|| existing.unit.clone());
+                        (existing.id, existing.custom_label.clone(), unit)
+                    }
+                } else {
+                    // Insert new discovered metric (hidden from dashboard by default)
+                    tx.execute(
+                        "INSERT OR IGNORE INTO metric_dictionary (name, unit, is_visible) VALUES (?1, ?2, 0)",
+                        params![record.name, record.unit],
+                    )?;
+                    let mut new_entry = tx.query_row(
+                        "SELECT id, custom_label, unit FROM metric_dictionary WHERE name = ?1",
+                        params![record.name],
+                        row_to_cached_metric,
+                    )?;
+                    backfill_unit_if_missing(
+                        &tx,
+                        new_entry.id,
+                        &mut new_entry.unit,
+                        record.unit.as_deref(),
+                    )?;
+                    let id = new_entry.id;
+                    let label = new_entry.custom_label.clone();
+                    let unit = record.unit.clone().or_else(|| new_entry.unit.clone());
+                    staged_cache.insert(record.name.clone(), new_entry);
+                    (id, label, unit)
+                };
+
+                // 2. Insert into telemetry_history
+                history_stmt.execute(params![
                     metric_id,
                     record.timestamp_ms,
                     record.value,
                     record.str_value,
                     now_ms
-                ],
-            )?;
+                ])?;
 
-            let val_json = match (record.value, &record.str_value) {
-                (Some(v), _) => serde_json::json!(v),
-                (None, Some(s)) => serde_json::json!(s),
-                _ => serde_json::json!(null),
-            };
+                let val_json = match (record.value, &record.str_value) {
+                    (Some(v), _) => serde_json::json!(v),
+                    (None, Some(s)) => serde_json::json!(s),
+                    _ => serde_json::json!(null),
+                };
 
-            points_to_broadcast.push(TelemetryPoint {
-                id: record.name.clone(),
-                utc: record.timestamp_ms,
-                value: val_json,
-                unit: record.unit.clone().or(unit),
-                label,
-            });
+                points_to_broadcast.push(TelemetryPoint {
+                    id: record.name.clone(),
+                    utc: record.timestamp_ms,
+                    value: val_json,
+                    unit,
+                    label,
+                });
+            }
         }
 
         tx.commit()?;
+        if !staged_cache.is_empty() {
+            self.write_cache().extend(staged_cache);
+        }
         Ok(points_to_broadcast)
     }
 
@@ -270,17 +357,7 @@ impl SenmlStorage {
             "#,
         )?;
 
-        let rows = stmt.query_map([], |row| {
-            let is_vis_int: i64 = row.get(5)?;
-            Ok(MetricEntry {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                unit: row.get(2)?,
-                custom_label: row.get(3)?,
-                display_order: row.get(4)?,
-                is_visible: is_vis_int != 0,
-            })
-        })?;
+        let rows = stmt.query_map([], row_to_metric_entry)?;
 
         let mut list = Vec::new();
         for r in rows {
@@ -418,19 +495,18 @@ impl SenmlStorage {
 
     /// Adds a metric to the active dashboard.
     pub fn add_dashboard_card(&self, name: &str, label: Option<String>) -> Result<MetricEntry> {
-        let conn = self.lock_conn();
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
 
-        let max_order: i64 = conn
-            .query_row(
-                "SELECT COALESCE(MAX(display_order), 0) FROM metric_dictionary WHERE is_visible = 1",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap_or(0);
+        let max_order: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(display_order), 0) FROM metric_dictionary WHERE is_visible = 1",
+            [],
+            |row| row.get(0),
+        )?;
 
         let next_order = max_order + 1;
 
-        conn.execute(
+        tx.execute(
             r#"
             INSERT INTO metric_dictionary (name, custom_label, display_order, is_visible)
             VALUES (?1, ?2, ?3, 1)
@@ -442,21 +518,15 @@ impl SenmlStorage {
             params![name, label, next_order],
         )?;
 
-        let entry: MetricEntry = conn.query_row(
+        let entry: MetricEntry = tx.query_row(
             "SELECT id, name, unit, custom_label, display_order, is_visible FROM metric_dictionary WHERE name = ?1",
             params![name],
-            |row| {
-                let vis: i64 = row.get(5)?;
-                Ok(MetricEntry {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    unit: row.get(2)?,
-                    custom_label: row.get(3)?,
-                    display_order: row.get(4)?,
-                    is_visible: vis != 0,
-                })
-            },
+            row_to_metric_entry,
         )?;
+
+        tx.commit()?;
+        self.write_cache()
+            .insert(entry.name.clone(), CachedMetric::from(&entry));
 
         drop(conn);
         self.persist_to_yaml_if_needed()?;
@@ -470,37 +540,32 @@ impl SenmlStorage {
         label: Option<String>,
         order: Option<i64>,
     ) -> Result<MetricEntry> {
-        let conn = self.lock_conn();
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
 
         if let Some(ref l) = label {
-            conn.execute(
+            tx.execute(
                 "UPDATE metric_dictionary SET custom_label = ?1 WHERE id = ?2",
                 params![l, id],
             )?;
         }
 
         if let Some(o) = order {
-            conn.execute(
+            tx.execute(
                 "UPDATE metric_dictionary SET display_order = ?1, is_visible = 1 WHERE id = ?2",
                 params![o, id],
             )?;
         }
 
-        let entry: MetricEntry = conn.query_row(
+        let entry: MetricEntry = tx.query_row(
             "SELECT id, name, unit, custom_label, display_order, is_visible FROM metric_dictionary WHERE id = ?1",
             params![id],
-            |row| {
-                let vis: i64 = row.get(5)?;
-                Ok(MetricEntry {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    unit: row.get(2)?,
-                    custom_label: row.get(3)?,
-                    display_order: row.get(4)?,
-                    is_visible: vis != 0,
-                })
-            },
+            row_to_metric_entry,
         )?;
+
+        tx.commit()?;
+        self.write_cache()
+            .insert(entry.name.clone(), CachedMetric::from(&entry));
 
         drop(conn);
         self.persist_to_yaml_if_needed()?;
@@ -769,5 +834,347 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM telemetry_history", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn test_insert_records_rollback_does_not_pollute_cache() -> Result<()> {
+        let storage = SenmlStorage::new(None, None)?;
+        storage.sync_initial_config(&[DashboardMetricConfig {
+            name: "urn:dtn:tx:existing".to_string(),
+            label: Some("Existing".to_string()),
+        }])?;
+
+        {
+            let conn = storage.lock_conn();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_tx_batch BEFORE INSERT ON telemetry_history \
+                 WHEN NEW.timestamp = 2000 \
+                 BEGIN SELECT RAISE(ABORT, 'simulated mid-batch failure'); END;",
+            )?;
+        }
+
+        let failing_batch = vec![
+            NormalizedSenmlRecord {
+                name: "urn:dtn:tx:existing".to_string(),
+                value: Some(12.5),
+                str_value: Some("12.5".to_string()),
+                unit: Some("V".to_string()),
+                timestamp_ms: 1000,
+            },
+            NormalizedSenmlRecord {
+                name: "urn:dtn:tx:new_a".to_string(),
+                value: Some(1.0),
+                str_value: Some("1".to_string()),
+                unit: Some("A".to_string()),
+                timestamp_ms: 1000,
+            },
+            NormalizedSenmlRecord {
+                name: "urn:dtn:tx:new_b".to_string(),
+                value: Some(2.0),
+                str_value: Some("2".to_string()),
+                unit: Some("W".to_string()),
+                timestamp_ms: 2000,
+            },
+        ];
+
+        assert!(storage.insert_records(&failing_batch).is_err());
+
+        // Cache must not contain rolled-back metrics or rolled-back unit updates
+        {
+            let cache = storage.read_cache();
+            assert!(!cache.contains_key("urn:dtn:tx:new_a"));
+            assert!(!cache.contains_key("urn:dtn:tx:new_b"));
+            let existing = cache
+                .get("urn:dtn:tx:existing")
+                .context("existing metric must remain cached")?;
+            assert_eq!(existing.custom_label.as_deref(), Some("Existing"));
+            assert_eq!(existing.unit, None);
+        }
+
+        // Database must have no telemetry rows and no rolled-back metrics/units
+        {
+            let conn = storage.lock_conn();
+            let history_count: i64 =
+                conn.query_row("SELECT COUNT(*) FROM telemetry_history", [], |r| r.get(0))?;
+            assert_eq!(history_count, 0);
+            let dict_count: i64 =
+                conn.query_row("SELECT COUNT(*) FROM metric_dictionary", [], |r| r.get(0))?;
+            assert_eq!(dict_count, 1);
+            let db_unit: Option<String> = conn.query_row(
+                "SELECT unit FROM metric_dictionary WHERE name = 'urn:dtn:tx:existing'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(db_unit, None);
+        }
+
+        // Subsequent valid batch must succeed cleanly (no stale foreign key IDs, and unit backfills)
+        let recovery_batch = vec![
+            NormalizedSenmlRecord {
+                name: "urn:dtn:tx:existing".to_string(),
+                value: Some(13.2),
+                str_value: Some("13.2".to_string()),
+                unit: Some("V".to_string()),
+                timestamp_ms: 3000,
+            },
+            NormalizedSenmlRecord {
+                name: "urn:dtn:tx:new_a".to_string(),
+                value: Some(3.5),
+                str_value: Some("3.5".to_string()),
+                unit: Some("A".to_string()),
+                timestamp_ms: 3000,
+            },
+        ];
+
+        let points = storage.insert_records(&recovery_batch)?;
+        assert_eq!(points.len(), 2);
+        assert_eq!(points[0].label.as_deref(), Some("Existing"));
+        assert_eq!(points[0].unit.as_deref(), Some("V"));
+        assert_eq!(points[1].unit.as_deref(), Some("A"));
+
+        let cache = storage.read_cache();
+        assert_eq!(
+            cache
+                .get("urn:dtn:tx:existing")
+                .and_then(|c| c.unit.as_deref()),
+            Some("V")
+        );
+        assert_eq!(
+            cache
+                .get("urn:dtn:tx:new_a")
+                .and_then(|c| c.unit.as_deref()),
+            Some("A")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_cache_hit_avoids_metric_dictionary_queries_and_stays_in_sync() -> Result<()> {
+        let storage = SenmlStorage::new(None, None)?;
+        storage.sync_initial_config(&[DashboardMetricConfig {
+            name: "urn:dtn:burst:volt".to_string(),
+            label: Some("Bus Voltage".to_string()),
+        }])?;
+
+        // Initial insert backfills unit into DB and cache
+        let seed_points = storage.insert_records(&[NormalizedSenmlRecord {
+            name: "urn:dtn:burst:volt".to_string(),
+            value: Some(27.5),
+            str_value: Some("27.5".to_string()),
+            unit: Some("V".to_string()),
+            timestamp_ms: 1000,
+        }])?;
+        assert_eq!(seed_points[0].label.as_deref(), Some("Bus Voltage"));
+        assert_eq!(seed_points[0].unit.as_deref(), Some("V"));
+
+        let volt_id = {
+            let cache = storage.read_cache();
+            let cached = cache
+                .get("urn:dtn:burst:volt")
+                .context("volt metric must be cached")?;
+            assert_eq!(cached.custom_label.as_deref(), Some("Bus Voltage"));
+            assert_eq!(cached.unit.as_deref(), Some("V"));
+            cached.id
+        };
+
+        // Re-opening via from_connection preloads (id, custom_label, unit) into cache
+        let reopened = SenmlStorage::from_connection(Arc::clone(&storage.conn), None)?;
+        {
+            let reopened_cache = reopened.read_cache();
+            let cached = reopened_cache
+                .get("urn:dtn:burst:volt")
+                .context("reopened cache must contain volt metric")?;
+            assert_eq!(cached.id, volt_id);
+            assert_eq!(cached.custom_label.as_deref(), Some("Bus Voltage"));
+            assert_eq!(cached.unit.as_deref(), Some("V"));
+        }
+
+        // Bypass storage to mutate DB row directly, then block INSERT/UPDATE on metric_dictionary:
+        // a cache-hit burst must neither write to nor SELECT from metric_dictionary.
+        {
+            let conn = storage.lock_conn();
+            conn.execute(
+                "UPDATE metric_dictionary SET custom_label = 'DB_ONLY_SENTINEL', unit = 'DB_U' WHERE id = ?1",
+                params![volt_id],
+            )?;
+            conn.execute_batch(
+                "CREATE TRIGGER forbid_dict_insert BEFORE INSERT ON metric_dictionary \
+                 BEGIN SELECT RAISE(ABORT, 'unexpected INSERT on cache hit'); END; \
+                 CREATE TRIGGER forbid_dict_update BEFORE UPDATE ON metric_dictionary \
+                 BEGIN SELECT RAISE(ABORT, 'unexpected UPDATE on cache hit'); END;",
+            )?;
+        }
+
+        let burst_points = storage.insert_records(&[
+            NormalizedSenmlRecord {
+                name: "urn:dtn:burst:volt".to_string(),
+                value: Some(27.6),
+                str_value: Some("27.6".to_string()),
+                unit: Some("V".to_string()),
+                timestamp_ms: 2000,
+            },
+            NormalizedSenmlRecord {
+                name: "urn:dtn:burst:volt".to_string(),
+                value: Some(27.7),
+                str_value: Some("27.7".to_string()),
+                unit: None,
+                timestamp_ms: 3000,
+            },
+        ])?;
+        assert_eq!(burst_points.len(), 2);
+        // Served from in-memory cache rather than SELECTing DB_ONLY_SENTINEL / DB_U
+        assert_eq!(burst_points[0].label.as_deref(), Some("Bus Voltage"));
+        assert_eq!(burst_points[0].unit.as_deref(), Some("V"));
+        assert_eq!(burst_points[1].label.as_deref(), Some("Bus Voltage"));
+        assert_eq!(burst_points[1].unit.as_deref(), Some("V"));
+
+        // Drop test triggers and restore canonical unit in DB before testing mutators
+        {
+            let conn = storage.lock_conn();
+            conn.execute_batch(
+                "DROP TRIGGER forbid_dict_insert; DROP TRIGGER forbid_dict_update;",
+            )?;
+            conn.execute(
+                "UPDATE metric_dictionary SET unit = 'V' WHERE id = ?1",
+                params![volt_id],
+            )?;
+        }
+
+        // update_dashboard_card keeps cached label in sync
+        let updated =
+            storage.update_dashboard_card(volt_id, Some("Main Bus".to_string()), Some(1))?;
+        assert_eq!(updated.custom_label.as_deref(), Some("Main Bus"));
+        let after_update = storage.insert_records(&[NormalizedSenmlRecord {
+            name: "urn:dtn:burst:volt".to_string(),
+            value: Some(27.8),
+            str_value: Some("27.8".to_string()),
+            unit: None,
+            timestamp_ms: 4000,
+        }])?;
+        assert_eq!(after_update[0].label.as_deref(), Some("Main Bus"));
+        assert_eq!(after_update[0].unit.as_deref(), Some("V"));
+
+        // add_dashboard_card populates and updates cached label while preserving unit
+        let added =
+            storage.add_dashboard_card("urn:dtn:burst:temp", Some("CPU Temp".to_string()))?;
+        {
+            let cache = storage.read_cache();
+            let cached = cache
+                .get("urn:dtn:burst:temp")
+                .context("added card must be cached")?;
+            assert_eq!(cached.id, added.id);
+            assert_eq!(cached.custom_label.as_deref(), Some("CPU Temp"));
+            assert_eq!(cached.unit, None);
+        }
+        let temp_pt = storage.insert_records(&[NormalizedSenmlRecord {
+            name: "urn:dtn:burst:temp".to_string(),
+            value: Some(41.0),
+            str_value: Some("41".to_string()),
+            unit: Some("Cel".to_string()),
+            timestamp_ms: 4000,
+        }])?;
+        assert_eq!(temp_pt[0].label.as_deref(), Some("CPU Temp"));
+        assert_eq!(temp_pt[0].unit.as_deref(), Some("Cel"));
+
+        storage.add_dashboard_card("urn:dtn:burst:temp", Some("Core Temp".to_string()))?;
+        let temp_pt2 = storage.insert_records(&[NormalizedSenmlRecord {
+            name: "urn:dtn:burst:temp".to_string(),
+            value: Some(42.0),
+            str_value: Some("42".to_string()),
+            unit: None,
+            timestamp_ms: 5000,
+        }])?;
+        assert_eq!(temp_pt2[0].label.as_deref(), Some("Core Temp"));
+        assert_eq!(temp_pt2[0].unit.as_deref(), Some("Cel"));
+
+        // sync_initial_config updates cached label while preserving stored unit
+        storage.sync_initial_config(&[DashboardMetricConfig {
+            name: "urn:dtn:burst:volt".to_string(),
+            label: Some("Primary Bus".to_string()),
+        }])?;
+        let after_sync = storage.insert_records(&[NormalizedSenmlRecord {
+            name: "urn:dtn:burst:volt".to_string(),
+            value: Some(27.9),
+            str_value: Some("27.9".to_string()),
+            unit: None,
+            timestamp_ms: 5000,
+        }])?;
+        assert_eq!(after_sync[0].label.as_deref(), Some("Primary Bus"));
+        assert_eq!(after_sync[0].unit.as_deref(), Some("V"));
+
+        // remove_dashboard_card and clear_dashboard preserve metric dictionary rows & cache consistency
+        storage.remove_dashboard_card(volt_id)?;
+        storage.clear_dashboard()?;
+        let after_clear = storage.insert_records(&[NormalizedSenmlRecord {
+            name: "urn:dtn:burst:volt".to_string(),
+            value: Some(28.0),
+            str_value: Some("28".to_string()),
+            unit: None,
+            timestamp_ms: 6000,
+        }])?;
+        assert_eq!(after_clear[0].label.as_deref(), Some("Primary Bus"));
+        assert_eq!(after_clear[0].unit.as_deref(), Some("V"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_same_batch_duplicate_new_metric_reuses_staged_cache() -> Result<()> {
+        let storage = SenmlStorage::new(None, None)?;
+        let batch = vec![
+            NormalizedSenmlRecord {
+                name: "urn:dtn:batch:rssi".to_string(),
+                value: Some(-75.0),
+                str_value: Some("-75".to_string()),
+                unit: None,
+                timestamp_ms: 1000,
+            },
+            NormalizedSenmlRecord {
+                name: "urn:dtn:batch:rssi".to_string(),
+                value: Some(-74.0),
+                str_value: Some("-74".to_string()),
+                unit: Some("dBm".to_string()),
+                timestamp_ms: 2000,
+            },
+            NormalizedSenmlRecord {
+                name: "urn:dtn:batch:rssi".to_string(),
+                value: Some(-73.0),
+                str_value: Some("-73".to_string()),
+                unit: None,
+                timestamp_ms: 3000,
+            },
+        ];
+
+        let points = storage.insert_records(&batch)?;
+        assert_eq!(points.len(), 3);
+        assert_eq!(points[0].unit, None);
+        assert_eq!(points[1].unit.as_deref(), Some("dBm"));
+        assert_eq!(points[2].unit.as_deref(), Some("dBm"));
+
+        let metrics = storage.list_metrics()?;
+        assert_eq!(metrics.len(), 1);
+        assert_eq!(metrics[0].unit.as_deref(), Some("dBm"));
+        assert_eq!(
+            storage
+                .read_cache()
+                .get("urn:dtn:batch:rssi")
+                .and_then(|c| c.unit.as_deref()),
+            Some("dBm")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_readme_documents_adr0001_parser_bounds() {
+        let readme = include_str!("../README.md");
+        assert_eq!(crate::parser::MAX_SENML_PAYLOAD_BYTES, 1024 * 1024);
+        assert_eq!(crate::parser::MAX_SENML_RECORDS, 4096);
+        assert!(
+            readme.contains("1 MiB / 4,096 records max"),
+            "README.md must document ADR 0001 1 MiB / 4,096 records cap"
+        );
+        assert!(
+            !readme.contains("2 MiB") && !readme.contains("1,000 records"),
+            "README.md must not retain stale 2 MiB / 1,000 records cap"
+        );
     }
 }
