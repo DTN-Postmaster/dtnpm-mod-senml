@@ -49,9 +49,10 @@ pub struct UpdateCardRequest {
 }
 
 fn internal_error<E: std::fmt::Display>(err: E) -> (StatusCode, Json<serde_json::Value>) {
+    tracing::error!(error = %err, "SenML API internal error");
     (
         StatusCode::INTERNAL_SERVER_ERROR,
-        Json(json!({ "error": err.to_string() })),
+        Json(json!({ "error": "Internal server error" })),
     )
 }
 
@@ -203,5 +204,57 @@ pub async fn clear_dashboard_cards(State(state): State<AppState>) -> impl IntoRe
     match state.senml_manager.storage().clear_dashboard() {
         Ok(()) => (StatusCode::OK, Json(json!({ "status": "cleared" }))).into_response(),
         Err(e) => internal_error(e).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use axum::http::StatusCode;
+    use dtnpm_web_core::TestServerBuilder;
+    use serde_json::{Value, json};
+
+    #[tokio::test]
+    async fn test_internal_error_does_not_leak_details() {
+        // 1. Direct helper test with sentinel "sqlite_secret_table"
+        let (status, axum::Json(body)) =
+            super::internal_error("query failed on sqlite_secret_table");
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        let serialized = body.to_string();
+        assert!(
+            !serialized.contains("sqlite_secret_table"),
+            "HTTP 500 body leaked internal error details: {serialized}"
+        );
+        assert_eq!(body, json!({ "error": "Internal server error" }));
+
+        // 2. End-to-end HTTP 500 when SQLite schema is broken
+        let srv = TestServerBuilder::new()
+            .node_id("dtn://f5test/")
+            .callsign("F5TEST")
+            .with_module(Arc::new(crate::SenmlModule::new()))
+            .build()
+            .await
+            .expect("TestServerBuilder should build with SenmlModule");
+
+        {
+            let conn_arc = srv.ctx.internal_storage.connection();
+            let conn = conn_arc.lock().unwrap();
+            conn.execute_batch("DROP TABLE telemetry_history; DROP TABLE metric_dictionary;")
+                .unwrap();
+        }
+
+        let resp = srv.get("/api/senml/v1/metrics").await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let resp_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let resp_text = String::from_utf8_lossy(&resp_bytes);
+        assert!(
+            !resp_text.contains("metric_dictionary") && !resp_text.contains("no such table"),
+            "HTTP 500 leaked SQLite table details: {resp_text}"
+        );
+        let parsed: Value = serde_json::from_slice(&resp_bytes).unwrap();
+        assert_eq!(parsed, json!({ "error": "Internal server error" }));
     }
 }
