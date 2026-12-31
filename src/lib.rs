@@ -22,7 +22,10 @@ pub mod storage;
 pub use manager::SenmlManager;
 pub use parser::{NormalizedSenmlRecord, parse_senml_payload};
 pub use service::SenmlService;
-pub use storage::{HistoryPoint, LatestMetricEntry, MetricEntry, SenmlStorage, TelemetryPoint};
+pub use storage::{
+    DEFAULT_MAX_HISTORY_POINTS, DEFAULT_MAX_HISTORY_ROWS, DEFAULT_MAX_METRICS_LIST, HistoryPoint,
+    LatestMetricEntry, MetricEntry, SenmlStorage, TelemetryPoint,
+};
 
 /// SQL schema applied on the shared SQLite connection when registering [`SenmlModule`].
 pub const SENML_SCHEMA_SQL: &str = include_str!("../migrations/0001_senml_schema.sql");

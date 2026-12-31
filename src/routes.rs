@@ -19,6 +19,7 @@ pub struct LatestMetricsQuery {
     pub id: Option<String>,
     pub ids: Option<String>,
     pub dashboard_only: Option<bool>,
+    pub limit: Option<usize>,
 }
 
 /// Query parameters for `GET /api/senml/v1/history` (Open MCT Telemetry API).
@@ -27,6 +28,7 @@ pub struct HistoryQuery {
     pub id: String,
     pub start: Option<i64>,
     pub end: Option<i64>,
+    pub limit: Option<usize>,
 }
 
 /// Request payload for adding a card to the SenML dashboard.
@@ -86,12 +88,11 @@ pub async fn get_latest_metrics(
     };
 
     let dashboard_only = query.dashboard_only.unwrap_or(false);
+    let storage = state.senml_manager.storage();
+    let max_limit = storage.max_metrics_list();
+    let effective_limit = query.limit.map_or(max_limit, |l| l.min(max_limit));
 
-    match state
-        .senml_manager
-        .storage()
-        .get_latest_metrics(filter_slice, dashboard_only)
-    {
+    match storage.get_latest_metrics_with_limit(filter_slice, dashboard_only, effective_limit) {
         Ok(latest) => (StatusCode::OK, Json(json!(latest))).into_response(),
         Err(e) => internal_error(e).into_response(),
     }
@@ -106,12 +107,11 @@ pub async fn get_history(
     let end = query.end.unwrap_or_else(|| {
         (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64 + 86_400_000
     });
+    let storage = state.senml_manager.storage();
+    let max_limit = storage.max_history_points();
+    let effective_limit = query.limit.map_or(max_limit, |l| l.min(max_limit));
 
-    match state
-        .senml_manager
-        .storage()
-        .get_history(&query.id, start, end)
-    {
+    match storage.get_history_with_limit(&query.id, start, end, effective_limit) {
         Ok(history) => (StatusCode::OK, Json(json!(history))).into_response(),
         Err(e) => internal_error(e).into_response(),
     }

@@ -19,3 +19,6 @@ CREATE TABLE IF NOT EXISTS telemetry_history (
 
 CREATE INDEX IF NOT EXISTS idx_telemetry_history
 ON telemetry_history (metric_id, timestamp ASC);
+
+CREATE INDEX IF NOT EXISTS idx_telemetry_history_ts
+ON telemetry_history (timestamp ASC, metric_id ASC);
