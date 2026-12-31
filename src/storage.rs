@@ -1,14 +1,23 @@
 //! SQLite persistence, dictionary caching and query engine for SenML telemetry.
 
 use anyhow::{Context, Result};
+use dtnpm_core::bounded::BoundedVecDeque;
+use dtnpm_core::secure_fs::{open_regular_nofollow, warn_if_permissive_mode};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use super::parser::NormalizedSenmlRecord;
 use dtnpm_core::config::DashboardMetricConfig;
+
+/// Maximum number of metric dictionary entries retained in the in-memory read-through cache.
+const MAX_METRIC_CACHE_ENTRIES: usize = 4096;
+
+/// Maximum configuration file size accepted when hot-persisting SenML dashboard cards (4 MiB).
+const MAX_CONFIG_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Metadata dictionary entry for a known telemetry metric.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,6 +68,50 @@ struct CachedMetric {
     id: i64,
     custom_label: Option<String>,
     unit: Option<String>,
+}
+
+/// Memory-bounded FIFO read-through cache for `metric_dictionary` rows.
+struct BoundedMetricCache {
+    map: HashMap<String, CachedMetric>,
+    order: BoundedVecDeque<String>,
+}
+
+impl BoundedMetricCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: BoundedVecDeque::new(capacity),
+        }
+    }
+
+    fn get(&self, name: &str) -> Option<&CachedMetric> {
+        self.map.get(name)
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, name: &str) -> bool {
+        self.map.contains_key(name)
+    }
+
+    fn insert(&mut self, name: String, entry: CachedMetric) {
+        if let Some(existing) = self.map.get_mut(&name) {
+            *existing = entry;
+            return;
+        }
+        if let Some(evicted) = self.order.push_back_evicting_oldest(name.clone()) {
+            self.map.remove(&evicted);
+        }
+        self.map.insert(name, entry);
+    }
+
+    fn extend<I>(&mut self, entries: I)
+    where
+        I: IntoIterator<Item = (String, CachedMetric)>,
+    {
+        for (name, entry) in entries {
+            self.insert(name, entry);
+        }
+    }
 }
 
 impl From<&MetricEntry> for CachedMetric {
@@ -119,7 +172,7 @@ fn row_to_metric_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<MetricEntry>
 #[derive(Clone)]
 pub struct SenmlStorage {
     conn: Arc<Mutex<Connection>>,
-    cache: Arc<RwLock<HashMap<String, CachedMetric>>>,
+    cache: Arc<RwLock<BoundedMetricCache>>,
     config_path: Arc<RwLock<Option<PathBuf>>>,
 }
 
@@ -162,10 +215,13 @@ impl SenmlStorage {
                 .execute_batch(include_str!("../migrations/0001_senml_schema.sql"))
                 .context("Failed to create SenML SQLite tables")?;
 
-            let mut cache = HashMap::new();
-            let mut stmt =
-                guard.prepare("SELECT id, custom_label, unit, name FROM metric_dictionary")?;
-            let mut rows = stmt.query([])?;
+            let mut cache = BoundedMetricCache::new(MAX_METRIC_CACHE_ENTRIES);
+            let mut stmt = guard.prepare(
+                "SELECT id, custom_label, unit, name FROM metric_dictionary
+                 ORDER BY is_visible DESC, COALESCE(display_order, 999999) ASC, id DESC
+                 LIMIT ?1",
+            )?;
+            let mut rows = stmt.query(params![MAX_METRIC_CACHE_ENTRIES as i64])?;
             while let Some(row) = rows.next()? {
                 let entry = row_to_cached_metric(row)?;
                 let name: String = row.get(3)?;
@@ -192,11 +248,11 @@ impl SenmlStorage {
         self.conn.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn read_cache(&self) -> std::sync::RwLockReadGuard<'_, HashMap<String, CachedMetric>> {
+    fn read_cache(&self) -> std::sync::RwLockReadGuard<'_, BoundedMetricCache> {
         self.cache.read().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn write_cache(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<String, CachedMetric>> {
+    fn write_cache(&self) -> std::sync::RwLockWriteGuard<'_, BoundedMetricCache> {
         self.cache.write().unwrap_or_else(|p| p.into_inner())
     }
 
@@ -611,9 +667,43 @@ impl SenmlStorage {
             .lock()
             .map_err(|_| anyhow::anyhow!("config sync lock poisoned"))?;
 
-        if !path.exists() {
+        let file = match open_regular_nofollow(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    "Skipping SenML dashboard config persistence because config path could not be opened safely: {e}"
+                );
+                return Ok(());
+            }
+        };
+        warn_if_permissive_mode(&path, "Station configuration file");
+        let meta = match file.metadata() {
+            Ok(m) => m,
+            Err(_) => return Ok(()),
+        };
+        if meta.len() > MAX_CONFIG_FILE_BYTES {
+            tracing::warn!(
+                path = %path.display(),
+                "Skipping SenML dashboard config persistence: config file exceeds {} bytes",
+                MAX_CONFIG_FILE_BYTES
+            );
             return Ok(());
         }
+
+        let mut raw_bytes = Vec::new();
+        if file
+            .take(MAX_CONFIG_FILE_BYTES.saturating_add(1))
+            .read_to_end(&mut raw_bytes)
+            .is_err()
+            || (raw_bytes.len() as u64) > MAX_CONFIG_FILE_BYTES
+        {
+            return Ok(());
+        }
+        let Ok(content) = String::from_utf8(raw_bytes) else {
+            return Ok(());
+        };
 
         let latest = self.get_latest_metrics(None, true)?;
         let metric_configs: Vec<DashboardMetricConfig> = latest
@@ -623,11 +713,6 @@ impl SenmlStorage {
                 label: m.custom_label,
             })
             .collect();
-
-        let content = match std::fs::read_to_string(&path) {
-            Ok(s) => s,
-            Err(_) => return Ok(()),
-        };
 
         let is_toml = path
             .extension()
@@ -797,6 +882,31 @@ mod tests {
         let saved_toml = std::fs::read_to_string(&toml_path).unwrap();
         assert!(saved_toml.contains("[senml]") || saved_toml.contains("metrics"));
         assert!(saved_toml.contains("urn:dtn:volt"));
+    }
+
+    #[test]
+    fn test_bounded_metric_cache_evicts_fifo_and_updates_in_place() {
+        let mut cache = BoundedMetricCache::new(2);
+        let mk = |id| CachedMetric {
+            id,
+            custom_label: None,
+            unit: Some("V".to_string()),
+        };
+
+        cache.insert("m1".to_string(), mk(1));
+        cache.insert("m2".to_string(), mk(2));
+        // Updating an existing key must not evict another entry
+        cache.insert("m1".to_string(), mk(10));
+        assert_eq!(cache.map.len(), 2);
+        assert_eq!(cache.get("m1").map(|m| m.id), Some(10));
+        assert_eq!(cache.get("m2").map(|m| m.id), Some(2));
+
+        // Inserting a 3rd distinct key evicts m1 (oldest)
+        cache.insert("m3".to_string(), mk(3));
+        assert_eq!(cache.map.len(), 2);
+        assert!(cache.get("m1").is_none());
+        assert_eq!(cache.get("m2").map(|m| m.id), Some(2));
+        assert_eq!(cache.get("m3").map(|m| m.id), Some(3));
     }
 
     #[test]
