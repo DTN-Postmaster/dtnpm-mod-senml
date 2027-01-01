@@ -19,6 +19,7 @@ pub struct LatestMetricsQuery {
     pub id: Option<String>,
     pub ids: Option<String>,
     pub dashboard_only: Option<bool>,
+    pub limit: Option<usize>,
 }
 
 /// Query parameters for `GET /api/senml/v1/history` (Open MCT Telemetry API).
@@ -27,6 +28,7 @@ pub struct HistoryQuery {
     pub id: String,
     pub start: Option<i64>,
     pub end: Option<i64>,
+    pub limit: Option<usize>,
 }
 
 /// Request payload for adding a card to the SenML dashboard.
@@ -47,9 +49,10 @@ pub struct UpdateCardRequest {
 }
 
 fn internal_error<E: std::fmt::Display>(err: E) -> (StatusCode, Json<serde_json::Value>) {
+    tracing::error!(error = %err, "SenML API internal error");
     (
         StatusCode::INTERNAL_SERVER_ERROR,
-        Json(json!({ "error": err.to_string() })),
+        Json(json!({ "error": "Internal server error" })),
     )
 }
 
@@ -86,12 +89,11 @@ pub async fn get_latest_metrics(
     };
 
     let dashboard_only = query.dashboard_only.unwrap_or(false);
+    let storage = state.senml_manager.storage();
+    let max_limit = storage.max_metrics_list();
+    let effective_limit = query.limit.map_or(max_limit, |l| l.min(max_limit));
 
-    match state
-        .senml_manager
-        .storage()
-        .get_latest_metrics(filter_slice, dashboard_only)
-    {
+    match storage.get_latest_metrics_with_limit(filter_slice, dashboard_only, effective_limit) {
         Ok(latest) => (StatusCode::OK, Json(json!(latest))).into_response(),
         Err(e) => internal_error(e).into_response(),
     }
@@ -106,12 +108,11 @@ pub async fn get_history(
     let end = query.end.unwrap_or_else(|| {
         (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64 + 86_400_000
     });
+    let storage = state.senml_manager.storage();
+    let max_limit = storage.max_history_points();
+    let effective_limit = query.limit.map_or(max_limit, |l| l.min(max_limit));
 
-    match state
-        .senml_manager
-        .storage()
-        .get_history(&query.id, start, end)
-    {
+    match storage.get_history_with_limit(&query.id, start, end, effective_limit) {
         Ok(history) => (StatusCode::OK, Json(json!(history))).into_response(),
         Err(e) => internal_error(e).into_response(),
     }
@@ -203,5 +204,57 @@ pub async fn clear_dashboard_cards(State(state): State<AppState>) -> impl IntoRe
     match state.senml_manager.storage().clear_dashboard() {
         Ok(()) => (StatusCode::OK, Json(json!({ "status": "cleared" }))).into_response(),
         Err(e) => internal_error(e).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use axum::http::StatusCode;
+    use dtnpm_web_core::TestServerBuilder;
+    use serde_json::{Value, json};
+
+    #[tokio::test]
+    async fn test_internal_error_does_not_leak_details() {
+        // 1. Direct helper test with sentinel "sqlite_secret_table"
+        let (status, axum::Json(body)) =
+            super::internal_error("query failed on sqlite_secret_table");
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        let serialized = body.to_string();
+        assert!(
+            !serialized.contains("sqlite_secret_table"),
+            "HTTP 500 body leaked internal error details: {serialized}"
+        );
+        assert_eq!(body, json!({ "error": "Internal server error" }));
+
+        // 2. End-to-end HTTP 500 when SQLite schema is broken
+        let srv = TestServerBuilder::new()
+            .node_id("dtn://f5test/")
+            .callsign("F5TEST")
+            .with_module(Arc::new(crate::SenmlModule::new()))
+            .build()
+            .await
+            .expect("TestServerBuilder should build with SenmlModule");
+
+        {
+            let conn_arc = srv.ctx.internal_storage.connection();
+            let conn = conn_arc.lock().unwrap();
+            conn.execute_batch("DROP TABLE telemetry_history; DROP TABLE metric_dictionary;")
+                .unwrap();
+        }
+
+        let resp = srv.get("/api/senml/v1/metrics").await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let resp_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let resp_text = String::from_utf8_lossy(&resp_bytes);
+        assert!(
+            !resp_text.contains("metric_dictionary") && !resp_text.contains("no such table"),
+            "HTTP 500 leaked SQLite table details: {resp_text}"
+        );
+        let parsed: Value = serde_json::from_slice(&resp_bytes).unwrap();
+        assert_eq!(parsed, json!({ "error": "Internal server error" }));
     }
 }

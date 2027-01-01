@@ -145,3 +145,70 @@ async fn test_senml_service_and_api_endpoints() {
     let latest_dash3: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(latest_dash3.as_array().unwrap().len(), 3);
 }
+
+#[tokio::test]
+async fn test_senml_history_http_endpoint_enforces_bounded_limit() {
+    let module = Arc::new(SenmlModule::new());
+    let srv = TestServerBuilder::new()
+        .node_id("dtn://f5test/")
+        .callsign("F5TEST")
+        .with_module(module.clone())
+        .build()
+        .await
+        .unwrap();
+
+    let manager = module
+        .manager()
+        .expect("SenmlManager should be initialized");
+    manager.storage().set_max_history_points(50);
+
+    let records: Vec<dtnpm_mod_senml::NormalizedSenmlRecord> = (0..120i64)
+        .map(|i| dtnpm_mod_senml::NormalizedSenmlRecord {
+            name: "urn:dtn:sensor:burst".to_string(),
+            value: Some(i as f64),
+            str_value: None,
+            unit: Some("V".to_string()),
+            timestamp_ms: 1_731_000_000_000 + i * 1000,
+        })
+        .collect();
+    manager.storage().insert_records(&records).unwrap();
+
+    // Unbounded query defaults to configured cap (50)
+    let res = srv
+        .get("/api/senml/v1/history?id=urn:dtn:sensor:burst&start=0&end=2000000000000")
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let history: Value = serde_json::from_slice(&body).unwrap();
+    let arr = history.as_array().unwrap();
+    assert_eq!(arr.len(), 50);
+    assert_eq!(arr[0]["utc"], 1_731_000_000_000i64 + 70 * 1000);
+    assert_eq!(arr[49]["utc"], 1_731_000_000_000i64 + 119 * 1000);
+
+    // Oversized explicit ?limit=999999 is still clamped to configured cap (50)
+    let res_clamped = srv
+        .get("/api/senml/v1/history?id=urn:dtn:sensor:burst&start=0&end=2000000000000&limit=999999")
+        .await;
+    assert_eq!(res_clamped.status(), StatusCode::OK);
+    let body_clamped = axum::body::to_bytes(res_clamped.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let history_clamped: Value = serde_json::from_slice(&body_clamped).unwrap();
+    assert_eq!(history_clamped.as_array().unwrap().len(), 50);
+
+    // Smaller explicit ?limit=10 returns 10 most recent points in ASC order
+    let res_small = srv
+        .get("/api/senml/v1/history?id=urn:dtn:sensor:burst&start=0&end=2000000000000&limit=10")
+        .await;
+    assert_eq!(res_small.status(), StatusCode::OK);
+    let body_small = axum::body::to_bytes(res_small.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let history_small: Value = serde_json::from_slice(&body_small).unwrap();
+    let small_arr = history_small.as_array().unwrap();
+    assert_eq!(small_arr.len(), 10);
+    assert_eq!(small_arr[0]["utc"], 1_731_000_000_000i64 + 110 * 1000);
+    assert_eq!(small_arr[9]["utc"], 1_731_000_000_000i64 + 119 * 1000);
+}

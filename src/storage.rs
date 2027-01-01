@@ -1,14 +1,33 @@
 //! SQLite persistence, dictionary caching and query engine for SenML telemetry.
 
 use anyhow::{Context, Result};
+use dtnpm_core::bounded::BoundedVecDeque;
+use dtnpm_core::secure_fs::{open_regular_nofollow, warn_if_permissive_mode};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use super::parser::NormalizedSenmlRecord;
 use dtnpm_core::config::DashboardMetricConfig;
+
+/// Default maximum number of historical points returned by a single `get_history` query.
+pub const DEFAULT_MAX_HISTORY_POINTS: usize = 10_000;
+
+/// Default maximum number of metrics returned by `list_metrics` and `get_latest_metrics`.
+pub const DEFAULT_MAX_METRICS_LIST: usize = 4096;
+
+/// Default maximum total rows retained in `telemetry_history` before oldest rows are pruned.
+pub const DEFAULT_MAX_HISTORY_ROWS: usize = 100_000;
+
+/// Maximum number of metric dictionary entries retained in the in-memory read-through cache.
+const MAX_METRIC_CACHE_ENTRIES: usize = 4096;
+
+/// Maximum configuration file size accepted when hot-persisting SenML dashboard cards (4 MiB).
+const MAX_CONFIG_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Metadata dictionary entry for a known telemetry metric.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,6 +78,50 @@ struct CachedMetric {
     id: i64,
     custom_label: Option<String>,
     unit: Option<String>,
+}
+
+/// Memory-bounded FIFO read-through cache for `metric_dictionary` rows.
+struct BoundedMetricCache {
+    map: HashMap<String, CachedMetric>,
+    order: BoundedVecDeque<String>,
+}
+
+impl BoundedMetricCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: BoundedVecDeque::new(capacity),
+        }
+    }
+
+    fn get(&self, name: &str) -> Option<&CachedMetric> {
+        self.map.get(name)
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, name: &str) -> bool {
+        self.map.contains_key(name)
+    }
+
+    fn insert(&mut self, name: String, entry: CachedMetric) {
+        if let Some(existing) = self.map.get_mut(&name) {
+            *existing = entry;
+            return;
+        }
+        if let Some(evicted) = self.order.push_back_evicting_oldest(name.clone()) {
+            self.map.remove(&evicted);
+        }
+        self.map.insert(name, entry);
+    }
+
+    fn extend<I>(&mut self, entries: I)
+    where
+        I: IntoIterator<Item = (String, CachedMetric)>,
+    {
+        for (name, entry) in entries {
+            self.insert(name, entry);
+        }
+    }
 }
 
 impl From<&MetricEntry> for CachedMetric {
@@ -119,8 +182,11 @@ fn row_to_metric_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<MetricEntry>
 #[derive(Clone)]
 pub struct SenmlStorage {
     conn: Arc<Mutex<Connection>>,
-    cache: Arc<RwLock<HashMap<String, CachedMetric>>>,
+    cache: Arc<RwLock<BoundedMetricCache>>,
     config_path: Arc<RwLock<Option<PathBuf>>>,
+    max_history_points: Arc<AtomicUsize>,
+    max_metrics_list: Arc<AtomicUsize>,
+    max_history_rows: Arc<AtomicUsize>,
 }
 
 impl SenmlStorage {
@@ -162,10 +228,13 @@ impl SenmlStorage {
                 .execute_batch(include_str!("../migrations/0001_senml_schema.sql"))
                 .context("Failed to create SenML SQLite tables")?;
 
-            let mut cache = HashMap::new();
-            let mut stmt =
-                guard.prepare("SELECT id, custom_label, unit, name FROM metric_dictionary")?;
-            let mut rows = stmt.query([])?;
+            let mut cache = BoundedMetricCache::new(MAX_METRIC_CACHE_ENTRIES);
+            let mut stmt = guard.prepare(
+                "SELECT id, custom_label, unit, name FROM metric_dictionary
+                 ORDER BY is_visible DESC, COALESCE(display_order, 999999) ASC, id DESC
+                 LIMIT ?1",
+            )?;
+            let mut rows = stmt.query(params![MAX_METRIC_CACHE_ENTRIES as i64])?;
             while let Some(row) = rows.next()? {
                 let entry = row_to_cached_metric(row)?;
                 let name: String = row.get(3)?;
@@ -178,7 +247,65 @@ impl SenmlStorage {
             conn,
             cache: Arc::new(RwLock::new(cache)),
             config_path: Arc::new(RwLock::new(config_path)),
+            max_history_points: Arc::new(AtomicUsize::new(DEFAULT_MAX_HISTORY_POINTS)),
+            max_metrics_list: Arc::new(AtomicUsize::new(DEFAULT_MAX_METRICS_LIST)),
+            max_history_rows: Arc::new(AtomicUsize::new(DEFAULT_MAX_HISTORY_ROWS)),
         })
+    }
+
+    /// Configures the maximum number of history points returned by a single query.
+    #[must_use]
+    pub fn with_max_history_points(self, limit: usize) -> Self {
+        self.set_max_history_points(limit);
+        self
+    }
+
+    /// Updates the maximum number of history points returned by a single query.
+    pub fn set_max_history_points(&self, limit: usize) {
+        self.max_history_points
+            .store(limit.max(1), Ordering::Relaxed);
+    }
+
+    /// Returns the configured maximum number of history points returned by a single query.
+    #[must_use]
+    pub fn max_history_points(&self) -> usize {
+        self.max_history_points.load(Ordering::Relaxed)
+    }
+
+    /// Configures the maximum number of metrics returned by list/latest queries.
+    #[must_use]
+    pub fn with_max_metrics_list(self, limit: usize) -> Self {
+        self.set_max_metrics_list(limit);
+        self
+    }
+
+    /// Updates the maximum number of metrics returned by list/latest queries.
+    pub fn set_max_metrics_list(&self, limit: usize) {
+        self.max_metrics_list.store(limit.max(1), Ordering::Relaxed);
+    }
+
+    /// Returns the configured maximum number of metrics returned by list/latest queries.
+    #[must_use]
+    pub fn max_metrics_list(&self) -> usize {
+        self.max_metrics_list.load(Ordering::Relaxed)
+    }
+
+    /// Configures the maximum total rows retained in `telemetry_history`.
+    #[must_use]
+    pub fn with_max_history_rows(self, limit: usize) -> Self {
+        self.set_max_history_rows(limit);
+        self
+    }
+
+    /// Updates the maximum total rows retained in `telemetry_history`.
+    pub fn set_max_history_rows(&self, limit: usize) {
+        self.max_history_rows.store(limit.max(1), Ordering::Relaxed);
+    }
+
+    /// Returns the configured maximum total rows retained in `telemetry_history`.
+    #[must_use]
+    pub fn max_history_rows(&self) -> usize {
+        self.max_history_rows.load(Ordering::Relaxed)
     }
 
     /// Sets or updates the config file path for synchronization.
@@ -192,11 +319,11 @@ impl SenmlStorage {
         self.conn.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn read_cache(&self) -> std::sync::RwLockReadGuard<'_, HashMap<String, CachedMetric>> {
+    fn read_cache(&self) -> std::sync::RwLockReadGuard<'_, BoundedMetricCache> {
         self.cache.read().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn write_cache(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<String, CachedMetric>> {
+    fn write_cache(&self) -> std::sync::RwLockWriteGuard<'_, BoundedMetricCache> {
         self.cache.write().unwrap_or_else(|p| p.into_inner())
     }
 
@@ -339,6 +466,25 @@ impl SenmlStorage {
             }
         }
 
+        let max_rows = i64::try_from(self.max_history_rows()).unwrap_or(i64::MAX);
+        let total_rows: i64 =
+            tx.query_row("SELECT COUNT(*) FROM telemetry_history", [], |r| r.get(0))?;
+        if total_rows > max_rows {
+            let excess = total_rows - max_rows;
+            tx.execute(
+                r#"
+                DELETE FROM telemetry_history
+                WHERE (metric_id, timestamp) IN (
+                    SELECT metric_id, timestamp
+                    FROM telemetry_history
+                    ORDER BY timestamp ASC, metric_id ASC
+                    LIMIT ?1
+                )
+                "#,
+                params![excess],
+            )?;
+        }
+
         tx.commit()?;
         if !staged_cache.is_empty() {
             self.write_cache().extend(staged_cache);
@@ -346,18 +492,25 @@ impl SenmlStorage {
         Ok(points_to_broadcast)
     }
 
-    /// Lists all known metrics in the dictionary.
+    /// Lists known metrics in the dictionary, bounded by [`Self::max_metrics_list`].
     pub fn list_metrics(&self) -> Result<Vec<MetricEntry>> {
+        self.list_metrics_with_limit(self.max_metrics_list())
+    }
+
+    /// Lists known metrics in the dictionary up to `limit` (clamped by [`Self::max_metrics_list`]).
+    pub fn list_metrics_with_limit(&self, limit: usize) -> Result<Vec<MetricEntry>> {
         let conn = self.lock_conn();
+        let cap = i64::try_from(limit.min(self.max_metrics_list())).unwrap_or(i64::MAX);
         let mut stmt = conn.prepare(
             r#"
             SELECT id, name, unit, custom_label, display_order, is_visible
             FROM metric_dictionary
             ORDER BY COALESCE(display_order, 999999), name ASC
+            LIMIT ?1
             "#,
         )?;
 
-        let rows = stmt.query_map([], row_to_metric_entry)?;
+        let rows = stmt.query_map(params![cap], row_to_metric_entry)?;
 
         let mut list = Vec::new();
         for r in rows {
@@ -366,13 +519,27 @@ impl SenmlStorage {
         Ok(list)
     }
 
-    /// Returns the latest known point for each metric (optionally filtered by name/id or dashboard_only).
+    /// Returns the latest known point for each metric (optionally filtered by name/id or dashboard_only),
+    /// bounded by [`Self::max_metrics_list`].
     pub fn get_latest_metrics(
         &self,
         filter_ids: Option<&[String]>,
         dashboard_only: bool,
     ) -> Result<Vec<LatestMetricEntry>> {
+        self.get_latest_metrics_with_limit(filter_ids, dashboard_only, self.max_metrics_list())
+    }
+
+    /// Returns the latest known point for each metric with SQL-level `filter_ids` filtering and
+    /// bounded `LIMIT` (clamped by [`Self::max_metrics_list`]).
+    pub fn get_latest_metrics_with_limit(
+        &self,
+        filter_ids: Option<&[String]>,
+        dashboard_only: bool,
+        limit: usize,
+    ) -> Result<Vec<LatestMetricEntry>> {
         let conn = self.lock_conn();
+        let max_list = self.max_metrics_list();
+        let cap = i64::try_from(limit.min(max_list)).unwrap_or(i64::MAX);
         let mut sql = String::from(
             r#"
             SELECT m.id, m.name, m.unit, m.custom_label, m.display_order, m.is_visible,
@@ -387,15 +554,52 @@ impl SenmlStorage {
             WHERE 1=1
             "#,
         );
+        let mut bind_values: Vec<rusqlite::types::Value> = Vec::new();
 
         if dashboard_only {
             sql.push_str(" AND m.is_visible = 1 ");
         }
 
-        sql.push_str(" ORDER BY COALESCE(m.display_order, 999999), m.name ASC");
+        if let Some(filters) = filter_ids
+            && !filters.is_empty()
+        {
+            let max_filters = max_list.min(4096);
+            let bounded = &filters[..filters.len().min(max_filters)];
+            let mut name_placeholders = Vec::with_capacity(bounded.len());
+            let mut id_placeholders = Vec::new();
+
+            for f in bounded {
+                bind_values.push(rusqlite::types::Value::Text(f.clone()));
+                name_placeholders.push(format!("?{}", bind_values.len()));
+            }
+            for f in bounded {
+                if let Ok(parsed_id) = f.parse::<i64>()
+                    && parsed_id.to_string() == *f
+                {
+                    bind_values.push(rusqlite::types::Value::Integer(parsed_id));
+                    id_placeholders.push(format!("?{}", bind_values.len()));
+                }
+            }
+
+            sql.push_str(" AND (m.name IN (");
+            sql.push_str(&name_placeholders.join(", "));
+            sql.push(')');
+            if !id_placeholders.is_empty() {
+                sql.push_str(" OR m.id IN (");
+                sql.push_str(&id_placeholders.join(", "));
+                sql.push(')');
+            }
+            sql.push(')');
+        }
+
+        bind_values.push(rusqlite::types::Value::Integer(cap));
+        sql.push_str(&format!(
+            " ORDER BY COALESCE(m.display_order, 999999), m.name ASC LIMIT ?{}",
+            bind_values.len()
+        ));
 
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map([], |row| {
+        let rows = stmt.query_map(rusqlite::params_from_iter(bind_values), |row| {
             let is_vis_int: i64 = row.get(5)?;
             Ok(LatestMetricEntry {
                 id: row.get(0)?,
@@ -412,29 +616,39 @@ impl SenmlStorage {
 
         let mut list = Vec::new();
         for r in rows {
-            let entry = r?;
-            if let Some(filters) = filter_ids
-                && !filters.is_empty()
-            {
-                let id_str = entry.id.to_string();
-                if !filters.iter().any(|f| f == &entry.name || f == &id_str) {
-                    continue;
-                }
-            }
-            list.push(entry);
+            list.push(r?);
         }
         Ok(list)
     }
 
-    /// Queries historical telemetry points for a given metric between start and end (in ms).
-    /// Returns points sorted chronologically (timestamp ASC) compatible with Open MCT.
+    /// Queries historical telemetry points for a given metric between start and end (in ms),
+    /// bounded by [`Self::max_history_points`] (returning the most recent points sorted chronologically).
     pub fn get_history(
         &self,
         metric_name_or_id: &str,
         start_ms: i64,
         end_ms: i64,
     ) -> Result<Vec<HistoryPoint>> {
+        self.get_history_with_limit(
+            metric_name_or_id,
+            start_ms,
+            end_ms,
+            self.max_history_points(),
+        )
+    }
+
+    /// Queries historical telemetry points for a given metric between start and end (in ms)
+    /// up to `limit` (clamped by [`Self::max_history_points`]), returning the most recent points
+    /// sorted chronologically (`timestamp ASC`) compatible with Open MCT.
+    pub fn get_history_with_limit(
+        &self,
+        metric_name_or_id: &str,
+        start_ms: i64,
+        end_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<HistoryPoint>> {
         let conn = self.lock_conn();
+        let cap = i64::try_from(limit.min(self.max_history_points())).unwrap_or(i64::MAX);
 
         let metric_id: Option<i64> = if let Ok(num_id) = metric_name_or_id.parse::<i64>() {
             Some(num_id)
@@ -454,13 +668,18 @@ impl SenmlStorage {
         let mut stmt = conn.prepare(
             r#"
             SELECT timestamp, value, str_value
-            FROM telemetry_history
-            WHERE metric_id = ?1 AND timestamp >= ?2 AND timestamp <= ?3
+            FROM (
+                SELECT timestamp, value, str_value
+                FROM telemetry_history
+                WHERE metric_id = ?1 AND timestamp >= ?2 AND timestamp <= ?3
+                ORDER BY timestamp DESC
+                LIMIT ?4
+            )
             ORDER BY timestamp ASC
             "#,
         )?;
 
-        let rows = stmt.query_map(params![m_id, start_ms, end_ms], |row| {
+        let rows = stmt.query_map(params![m_id, start_ms, end_ms, cap], |row| {
             let utc: i64 = row.get(0)?;
             let v_num: Option<f64> = row.get(1)?;
             let v_str: Option<String> = row.get(2)?;
@@ -611,9 +830,43 @@ impl SenmlStorage {
             .lock()
             .map_err(|_| anyhow::anyhow!("config sync lock poisoned"))?;
 
-        if !path.exists() {
+        let file = match open_regular_nofollow(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    "Skipping SenML dashboard config persistence because config path could not be opened safely: {e}"
+                );
+                return Ok(());
+            }
+        };
+        warn_if_permissive_mode(&path, "Station configuration file");
+        let meta = match file.metadata() {
+            Ok(m) => m,
+            Err(_) => return Ok(()),
+        };
+        if meta.len() > MAX_CONFIG_FILE_BYTES {
+            tracing::warn!(
+                path = %path.display(),
+                "Skipping SenML dashboard config persistence: config file exceeds {} bytes",
+                MAX_CONFIG_FILE_BYTES
+            );
             return Ok(());
         }
+
+        let mut raw_bytes = Vec::new();
+        if file
+            .take(MAX_CONFIG_FILE_BYTES.saturating_add(1))
+            .read_to_end(&mut raw_bytes)
+            .is_err()
+            || (raw_bytes.len() as u64) > MAX_CONFIG_FILE_BYTES
+        {
+            return Ok(());
+        }
+        let Ok(content) = String::from_utf8(raw_bytes) else {
+            return Ok(());
+        };
 
         let latest = self.get_latest_metrics(None, true)?;
         let metric_configs: Vec<DashboardMetricConfig> = latest
@@ -623,11 +876,6 @@ impl SenmlStorage {
                 label: m.custom_label,
             })
             .collect();
-
-        let content = match std::fs::read_to_string(&path) {
-            Ok(s) => s,
-            Err(_) => return Ok(()),
-        };
 
         let is_toml = path
             .extension()
@@ -797,6 +1045,31 @@ mod tests {
         let saved_toml = std::fs::read_to_string(&toml_path).unwrap();
         assert!(saved_toml.contains("[senml]") || saved_toml.contains("metrics"));
         assert!(saved_toml.contains("urn:dtn:volt"));
+    }
+
+    #[test]
+    fn test_bounded_metric_cache_evicts_fifo_and_updates_in_place() {
+        let mut cache = BoundedMetricCache::new(2);
+        let mk = |id| CachedMetric {
+            id,
+            custom_label: None,
+            unit: Some("V".to_string()),
+        };
+
+        cache.insert("m1".to_string(), mk(1));
+        cache.insert("m2".to_string(), mk(2));
+        // Updating an existing key must not evict another entry
+        cache.insert("m1".to_string(), mk(10));
+        assert_eq!(cache.map.len(), 2);
+        assert_eq!(cache.get("m1").map(|m| m.id), Some(10));
+        assert_eq!(cache.get("m2").map(|m| m.id), Some(2));
+
+        // Inserting a 3rd distinct key evicts m1 (oldest)
+        cache.insert("m3".to_string(), mk(3));
+        assert_eq!(cache.map.len(), 2);
+        assert!(cache.get("m1").is_none());
+        assert_eq!(cache.get("m2").map(|m| m.id), Some(2));
+        assert_eq!(cache.get("m3").map(|m| m.id), Some(3));
     }
 
     #[test]
@@ -1176,5 +1449,116 @@ mod tests {
             !readme.contains("2 MiB") && !readme.contains("1,000 records"),
             "README.md must not retain stale 2 MiB / 1,000 records cap"
         );
+    }
+
+    #[test]
+    fn test_history_query_is_bounded_to_default_limit() -> Result<()> {
+        let storage = SenmlStorage::new(None, None)?;
+        let records: Vec<NormalizedSenmlRecord> = (0..10_050i64)
+            .map(|i| NormalizedSenmlRecord {
+                name: "urn:dtn:bound:temp".to_string(),
+                value: Some(i as f64),
+                str_value: None,
+                unit: Some("Cel".to_string()),
+                timestamp_ms: 1_700_000_000_000 + i * 1000,
+            })
+            .collect();
+        storage.insert_records(&records)?;
+
+        let history = storage.get_history("urn:dtn:bound:temp", 0, i64::MAX)?;
+        assert_eq!(history.len(), DEFAULT_MAX_HISTORY_POINTS);
+        // Must preserve chronological ASC order and keep the most recent points
+        assert_eq!(history[0].utc, 1_700_000_000_000 + 50 * 1000);
+        assert_eq!(
+            history[DEFAULT_MAX_HISTORY_POINTS - 1].utc,
+            1_700_000_000_000 + 10_049 * 1000
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_retention_cap_prunes_oldest_rows_and_metrics_queries_are_bounded() -> Result<()> {
+        let storage = SenmlStorage::new(None, None)?
+            .with_max_history_rows(25)
+            .with_max_history_points(10)
+            .with_max_metrics_list(3);
+
+        // 1. Insert 40 points across batches: retention cap must prune oldest rows leaving newest 25
+        let batch1: Vec<NormalizedSenmlRecord> = (0..20i64)
+            .map(|i| NormalizedSenmlRecord {
+                name: "urn:dtn:ret:a".to_string(),
+                value: Some(i as f64),
+                str_value: None,
+                unit: Some("V".to_string()),
+                timestamp_ms: 1000 + i * 100,
+            })
+            .collect();
+        storage.insert_records(&batch1)?;
+
+        let batch2: Vec<NormalizedSenmlRecord> = (20..40i64)
+            .map(|i| NormalizedSenmlRecord {
+                name: "urn:dtn:ret:a".to_string(),
+                value: Some(i as f64),
+                str_value: None,
+                unit: Some("V".to_string()),
+                timestamp_ms: 1000 + i * 100,
+            })
+            .collect();
+        storage.insert_records(&batch2)?;
+
+        let total_rows: i64 =
+            storage
+                .lock_conn()
+                .query_row("SELECT COUNT(*) FROM telemetry_history", [], |r| r.get(0))?;
+        assert_eq!(total_rows, 25);
+
+        let min_ts: i64 = storage.lock_conn().query_row(
+            "SELECT MIN(timestamp) FROM telemetry_history",
+            [],
+            |r| r.get(0),
+        )?;
+        // Oldest 15 rows (indices 0..15) must have been purged; index 15 has ts = 1000 + 1500 = 2500
+        assert_eq!(min_ts, 1000 + 15 * 100);
+
+        // 2. get_history respects configured max_history_points (10)
+        let hist = storage.get_history("urn:dtn:ret:a", 0, i64::MAX)?;
+        assert_eq!(hist.len(), 10);
+        assert_eq!(hist[0].utc, 1000 + 30 * 100);
+        assert_eq!(hist[9].utc, 1000 + 39 * 100);
+
+        // 3. list_metrics and get_latest_metrics respect max_metrics_list (3),
+        //    while SQL WHERE filter_ids finds metrics beyond the LIMIT cap by name or numeric id.
+        let metric_records: Vec<NormalizedSenmlRecord> = (0..6i64)
+            .map(|i| NormalizedSenmlRecord {
+                name: format!("urn:dtn:list:m{i:02}"),
+                value: Some(i as f64),
+                str_value: None,
+                unit: None,
+                timestamp_ms: 5000 + i,
+            })
+            .collect();
+        storage.insert_records(&metric_records)?;
+
+        let listed = storage.list_metrics()?;
+        assert_eq!(listed.len(), 3);
+
+        let latest_unfiltered = storage.get_latest_metrics(None, false)?;
+        assert_eq!(latest_unfiltered.len(), 3);
+
+        // Metric m05 is past the LIMIT 3 alphabetically, but SQL WHERE filtering must still locate it
+        let target_name = "urn:dtn:list:m05".to_string();
+        let filtered_by_name =
+            storage.get_latest_metrics(Some(std::slice::from_ref(&target_name)), false)?;
+        assert_eq!(filtered_by_name.len(), 1);
+        assert_eq!(filtered_by_name[0].name, target_name);
+        assert_eq!(filtered_by_name[0].value, Some(5.0));
+
+        // Numeric ID filtering via SQL WHERE must also locate it
+        let target_id_str = filtered_by_name[0].id.to_string();
+        let filtered_by_id = storage.get_latest_metrics(Some(&[target_id_str]), false)?;
+        assert_eq!(filtered_by_id.len(), 1);
+        assert_eq!(filtered_by_id[0].name, target_name);
+
+        Ok(())
     }
 }

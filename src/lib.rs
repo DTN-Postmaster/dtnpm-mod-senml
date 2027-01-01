@@ -4,8 +4,9 @@
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
-use axum::Router;
+use axum::http::StatusCode;
 use axum::routing::{get, put};
+use axum::{Json, Router};
 use hardy_async::async_trait;
 use hardy_bpv7::eid::Service;
 use rusqlite::Connection;
@@ -21,7 +22,10 @@ pub mod storage;
 pub use manager::SenmlManager;
 pub use parser::{NormalizedSenmlRecord, parse_senml_payload};
 pub use service::SenmlService;
-pub use storage::{HistoryPoint, LatestMetricEntry, MetricEntry, SenmlStorage, TelemetryPoint};
+pub use storage::{
+    DEFAULT_MAX_HISTORY_POINTS, DEFAULT_MAX_HISTORY_ROWS, DEFAULT_MAX_METRICS_LIST, HistoryPoint,
+    LatestMetricEntry, MetricEntry, SenmlStorage, TelemetryPoint,
+};
 
 /// SQL schema applied on the shared SQLite connection when registering [`SenmlModule`].
 pub const SENML_SCHEMA_SQL: &str = include_str!("../migrations/0001_senml_schema.sql");
@@ -123,12 +127,30 @@ impl WebModule for SenmlModule {
     }
 
     fn api_routes(&self, ctx: &ModuleContext) -> Router<()> {
-        let senml_manager = self.get_or_init_manager(ctx).unwrap_or_else(|e| {
-            tracing::warn!("SenmlModule: falling back to in-memory storage after init error: {e}");
-            SenmlManager::new(
-                SenmlStorage::new(None, None).expect("in-memory SenmlStorage must succeed"),
-            )
-        });
+        let senml_manager = match self.get_or_init_manager(ctx) {
+            Ok(manager) => manager,
+            Err(e) => {
+                tracing::warn!(
+                    "SenmlModule: falling back to in-memory storage after init error: {e}"
+                );
+                match SenmlStorage::new(None, None) {
+                    Ok(storage) => SenmlManager::new(storage),
+                    Err(fallback_err) => {
+                        tracing::error!(
+                            "SenmlModule: failed to initialize fallback in-memory storage: {fallback_err}"
+                        );
+                        return Router::new().fallback(|| async {
+                            (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                Json(serde_json::json!({
+                                    "error": "SenML telemetry storage unavailable"
+                                })),
+                            )
+                        });
+                    }
+                }
+            }
+        };
         let state = SenmlState {
             ctx: ctx.clone(),
             senml_manager,
